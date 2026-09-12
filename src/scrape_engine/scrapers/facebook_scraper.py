@@ -95,6 +95,9 @@ async def login(timeout: int = 180, *, headless: bool = False, proxy_url: str | 
                 elapsed += _CHECK_INTERVAL_S
                 cookies = await context.cookies()
                 if any(c.get("name") == _AUTH_COOKIE for c in cookies):
+                    # Give auxiliary session cookies (xs, fr, etc.) a moment to be flushed
+                    await page.wait_for_timeout(1500)
+                    cookies = await context.cookies()
                     _save_cookies(cookies)
                     return {
                         "logged_in": True,
@@ -124,9 +127,21 @@ def _save_cookies(cookies: list[dict]) -> None:
 
 
 def _serializable_cookie(cookie: dict) -> dict:
-    """Return a JSON-safe copy of a Playwright cookie dict."""
-    keep = ("name", "value", "domain", "path", "expires")
-    return {k: cookie.get(k) for k in keep}
+    """Return a JSON-safe copy of a Playwright cookie dict preserving security flags."""
+    keep = ("name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite")
+    res = {}
+    for k in keep:
+        if k in cookie and cookie[k] is not None:
+            if k == "expires":
+                try:
+                    exp = float(cookie[k])
+                    if exp > 0:
+                        res[k] = exp
+                except (ValueError, TypeError):
+                    pass
+            else:
+                res[k] = cookie[k]
+    return res
 
 
 class FacebookScraper(BaseScraper):
@@ -190,17 +205,31 @@ class FacebookScraper(BaseScraper):
             raw = json.loads(path.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             return []
-        return [
-            {
+        loaded = []
+        for c in raw:
+            if not c.get("name") or c.get("value") is None:
+                continue
+            item = {
                 "name": c.get("name"),
                 "value": c.get("value"),
                 "domain": c.get("domain"),
                 "path": c.get("path") or "/",
-                "expires": c.get("expires") or -1,
             }
-            for c in raw
-            if c.get("name") and c.get("value") is not None
-        ]
+            if c.get("expires") is not None:
+                try:
+                    exp = float(c.get("expires"))
+                    if exp > 0:
+                        item["expires"] = exp
+                except (ValueError, TypeError):
+                    pass
+            if "httpOnly" in c:
+                item["httpOnly"] = bool(c.get("httpOnly"))
+            if "secure" in c:
+                item["secure"] = bool(c.get("secure"))
+            if c.get("sameSite") in ("Strict", "Lax", "None"):
+                item["sameSite"] = c.get("sameSite")
+            loaded.append(item)
+        return loaded
 
     # ------------------------------------------------------------------
     # Extraction (best-effort; leans on og: meta tags shared on listings)
